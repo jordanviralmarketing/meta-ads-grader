@@ -16,16 +16,28 @@ from config import (
     onrender_host_redirect_enabled,
 )
 import capi
+import ghl
 import sessions
 import storage
 
 app = Flask(__name__)
 app.secret_key = FLASK_SECRET_KEY
-# gunicorn leaves the root logger at WARNING, which would hide capi's INFO lines.
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+
+
+def configure_logging():
+    """Show INFO logs under gunicorn.
+
+    basicConfig does nothing once another library has attached a handler, and
+    the root level can stay at WARNING. Set the level on every startup.
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logging.getLogger().setLevel(logging.INFO)
+
+
+configure_logging()
 
 
 class _DropQueryStringFilter(logging.Filter):
@@ -576,7 +588,16 @@ def _claim_grade_view(report, report_id):
     seen[account_key] = event_id
     session["grade_view_ids"] = seen
     _schedule_grade_view(report, event_id)
+    _schedule_ghl_grade(report)
     return event_id
+
+
+def _schedule_ghl_grade(report):
+    """Tell GoHighLevel this creator finished a grade. Shared views never get here."""
+    email = session.get("email") or ""
+    if not isinstance(email, str):
+        email = ""
+    ghl.schedule_grade(email, report.get("score"), ghl.top_issue(report.get("categories")))
 
 
 @app.route("/report/<report_id>")

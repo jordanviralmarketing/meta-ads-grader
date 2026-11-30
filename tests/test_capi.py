@@ -192,8 +192,10 @@ class ConversionsApiLogTests(unittest.TestCase):
         self.assertNotIn(FAKE_TOKEN, text)
 
     def test_capi_logger_level_is_info_after_app_import(self):
-        import app as grader  # noqa: F401
+        import app as grader
 
+        logging.getLogger().setLevel(logging.WARNING)
+        grader.configure_logging()
         self.assertEqual(logging.getLogger("capi").getEffectiveLevel(), logging.INFO)
 
     def test_request_exception_logs_only_the_exception_type(self):
