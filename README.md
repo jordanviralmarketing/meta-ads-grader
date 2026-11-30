@@ -85,9 +85,9 @@ When a grade finishes, the app POSTs JSON to `GHL_GRADE_WEBHOOK_URL`:
 {"email": "lead@example.com", "score": 82, "top_issue": "Budget Capacity & Structure", "tags": ["grader completed"]}
 ```
 
-`email` is the address captured by `/start`. `score` is the overall grade score. `top_issue` is the name of the lowest-scoring category other than Overall System Alignment. The report URL and report id are not included. The call runs in the background with a 5 second timeout. A failure is logged as an exception type or an HTTP status code and does not affect the report.
+`email` is the address captured by `/start`. `score` is the overall grade score. `top_issue` is the name of the lowest-scoring category under 60, other than Overall System Alignment. When every check is 60 or above, `top_issue` is an empty string. The report URL and report id are not included. The call runs in the background with a 5 second timeout. A failure is logged as an exception type or an HTTP status code and does not affect the report.
 
-The webhook is skipped, with one info line and no URL, when `GHL_GRADE_WEBHOOK_URL` is unset. It is also skipped for a test grade: no email was captured, the address contains `jordan+test`, or `META_CAPI_TEST_EVENT_CODE` is set.
+The webhook is skipped, with one info line and no URL, when `GHL_GRADE_WEBHOOK_URL` is unset. It is also skipped for a test grade: no email was captured, the address contains `jordan+test`, or `META_CAPI_TEST_EVENT_CODE` is set. A grade with no campaign rows is skipped as no data. The first view is claimed in SQLite, so only one gunicorn worker sends the webhook and the Conversions API event.
 
 In GoHighLevel, create a workflow with an Inbound Webhook trigger. Copy that trigger's URL into the Render env var `GHL_GRADE_WEBHOOK_URL` (do not put it in the repo). On the webhook body, find or create the contact by `email`, add the tag `grader completed`, and save `score` and `top_issue` onto the contact's custom fields.
 

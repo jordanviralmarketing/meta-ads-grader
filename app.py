@@ -579,6 +579,10 @@ def _claim_grade_view(report, report_id):
     account_key = report.get("account_key") or ""
     if not account_key:
         return None
+    # One claim in SQLite, shared by every gunicorn worker. The session
+    # check below still stops a second account grade in this same browser.
+    if not app.report_store.claim_first_view(report_id):
+        return None
     seen = session.get("grade_view_ids")
     if not isinstance(seen, dict):
         seen = {}
@@ -597,7 +601,13 @@ def _schedule_ghl_grade(report):
     email = session.get("email") or ""
     if not isinstance(email, str):
         email = ""
-    ghl.schedule_grade(email, report.get("score"), ghl.top_issue(report.get("categories")))
+    insights = report.get("insights")
+    ghl.schedule_grade(
+        email,
+        report.get("score"),
+        ghl.top_issue(report.get("categories")),
+        has_data=bool(insights),
+    )
 
 
 @app.route("/report/<report_id>")

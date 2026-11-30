@@ -21,13 +21,15 @@ def webhook_url():
     return value.strip()
 
 
-def skip_reason(email):
+def skip_reason(email, has_data=True):
     """Why this grade must not be sent, or '' when it should.
 
     A grade is a test when META_CAPI_TEST_EVENT_CODE is set, when the captured
     address contains jordan+test (the same skip the Conversions API uses), or
-    when /start never stored an email.
+    when /start never stored an email. A grade with no campaign rows is no data.
     """
+    if not has_data:
+        return "no data"
     if not isinstance(email, str) or not email.strip():
         return "no email"
     if "jordan+test" in email.strip().lower():
@@ -39,15 +41,19 @@ def skip_reason(email):
 
 
 def top_issue(categories):
-    """Short title of the weakest finding. Alignment is a summary, not a finding."""
+    """Short title of the weakest finding under 60. Alignment is not a finding.
+
+    When every check is 60 or above there is no issue to name, so this is empty.
+    """
     findings = [
         category
         for category in categories or []
         if isinstance(category, dict) and category.get("name") != "Overall System Alignment"
     ]
-    if not findings:
+    weak = [category for category in findings if category.get("score", 101) < 60]
+    if not weak:
         return ""
-    weakest = min(findings, key=lambda category: category.get("score", 101))
+    weakest = min(weak, key=lambda category: category.get("score", 101))
     name = weakest.get("name")
     return name if isinstance(name, str) else ""
 
@@ -72,12 +78,12 @@ def _post(url, payload):
     _log.warning("GHL grade webhook failed status=%s", response.status_code)
 
 
-def schedule_grade(email, score, issue):
+def schedule_grade(email, score, issue, has_data=True):
     """POST the grade without delaying the report. False when nothing is sent."""
     if not webhook_url():
         _log.info("GHL grade webhook disabled")
         return False
-    reason = skip_reason(email)
+    reason = skip_reason(email, has_data=has_data)
     if reason:
         _log.info("GHL grade webhook skipped: %s", reason)
         return False

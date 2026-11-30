@@ -1,4 +1,5 @@
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -9,6 +10,8 @@ os.environ.setdefault("FLASK_SECRET_KEY", "unit-test-flask-key")
 
 import app as grader  # noqa: E402
 import ghl  # noqa: E402
+import storage  # noqa: E402
+from flask import session  # noqa: E402
 
 EMAIL = "grade-lead@example.com"
 WEBHOOK = "https://hooks.example.test/inbound-do-not-log"
@@ -59,6 +62,22 @@ class GradeWebhookTests(unittest.TestCase):
         )
         self.assertNotIn("report", payload)
         self.assertNotIn("url", payload)
+        healthy = [
+            {"name": "Budget Capacity & Structure", "score": 85},
+            {"name": "Creative Volume & Variety", "score": 80},
+            {"name": "Overall System Alignment", "score": 50},
+        ]
+        self.assertEqual(ghl.top_issue(healthy), "")
+
+    def test_no_data_grade_is_skipped(self):
+        os.environ["GHL_GRADE_WEBHOOK_URL"] = WEBHOOK
+        with mock.patch.object(ghl.requests, "post") as post:
+            with self.assertLogs("ghl", level="INFO") as logs:
+                self.assertFalse(ghl.schedule_grade(EMAIL, 40, "", has_data=False))
+        post.assert_not_called()
+        self.assertIn("skipped: no data", "\n".join(logs.output))
+        self.assertNotIn(EMAIL, "\n".join(logs.output))
+        self.assertNotIn(WEBHOOK, "\n".join(logs.output))
 
     def test_unset_url_makes_no_call_and_logs_no_url(self):
         with mock.patch.object(ghl.requests, "post") as post:
@@ -179,6 +198,91 @@ class GradeWebhookTests(unittest.TestCase):
             os.environ.pop("GHL_GRADE_WEBHOOK_URL", None)
         self.assertEqual(viewed.status_code, 200)
         self.assertIn("Your Meta Ads Grade", viewed.get_data(as_text=True))
+
+    def test_claim_first_view_is_once_and_rejects_bad_ids(self):
+        path = os.path.join(tempfile.mkdtemp(), "reports.sqlite")
+        store = storage.SqliteReportStore(path)
+        other = storage.SqliteReportStore(path)
+        report_id = storage.new_opaque_id(16)
+        self.assertFalse(store.claim_first_view("short"))
+        self.assertFalse(store.claim_first_view("../" + report_id))
+        self.assertTrue(store.claim_first_view(report_id))
+        self.assertFalse(store.claim_first_view(report_id))
+        self.assertFalse(other.claim_first_view(report_id))
+
+        memory = storage.ReportStore()
+        self.assertTrue(memory.claim_first_view(report_id))
+        self.assertFalse(memory.claim_first_view(report_id))
+
+        raced = []
+        barrier = threading.Barrier(2)
+        second_id = storage.new_opaque_id(16)
+
+        def claim(store):
+            barrier.wait(timeout=2)
+            raced.append(store.claim_first_view(second_id))
+
+        threads = [
+            threading.Thread(target=claim, args=(store,)),
+            threading.Thread(target=claim, args=(other,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(sorted(raced), [False, True])
+
+    def test_concurrent_first_views_schedule_once(self):
+        path = os.path.join(tempfile.mkdtemp(), "reports.sqlite")
+        grader.app.report_store = storage.SqliteReportStore(path)
+        report = {
+            "grade": "D",
+            "score": 55,
+            "insights": [{"spend": "10"}],
+            "categories": [
+                {"name": "Creative Volume & Variety", "score": 40, "notes": []},
+                {"name": "Overall System Alignment", "score": 50, "notes": []},
+            ],
+            "summary": "x",
+            "total_spend": 10,
+            "account_key": "a" * 64,
+        }
+        report_id = grader.app.report_store.save(report)
+        loaded = grader.app.report_store.get(report_id)
+        barrier = threading.Barrier(2)
+        outcomes = []
+        errors = []
+
+        def first_view():
+            try:
+                with grader.app.test_request_context("/report/" + report_id):
+                    session["owned_report_ids"] = [report_id]
+                    session["email"] = EMAIL
+                    session["grade_view_ids"] = {}
+                    barrier.wait(timeout=2)
+                    outcomes.append(grader._claim_grade_view(loaded, report_id))
+            except Exception as exc:
+                errors.append(exc)
+
+        os.environ["GHL_GRADE_WEBHOOK_URL"] = WEBHOOK
+        try:
+            with mock.patch.object(grader.ghl, "schedule_grade", return_value=True) as ghl_send, \
+                    mock.patch.object(grader.capi, "schedule_grade_view_event", return_value=True) as capi_send:
+                threads = [threading.Thread(target=first_view) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=5)
+                self.assertEqual(errors, [])
+                self.assertEqual(ghl_send.call_count, 1)
+                self.assertEqual(capi_send.call_count, 1)
+        finally:
+            os.environ.pop("GHL_GRADE_WEBHOOK_URL", None)
+            grader.app.report_store = storage.open_report_store()
+
+        claimed = [item for item in outcomes if item]
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(len(outcomes), 2)
 
 
 if __name__ == "__main__":
