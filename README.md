@@ -19,7 +19,8 @@ The session cookie holds only an opaque id. Session data is stored on disk (Cach
 | `ONRENDER_HOST_REDIRECT` | No | on. `0`, `false`, `no`, or `off` disables the redirect below |
 | `STRATEGY_SESSION_URL` | No | the current strategy-call booking URL |
 | `META_CAPI_ACCESS_TOKEN` | No | unset; the Conversions API call is skipped |
-| `META_CAPI_TEST_EVENT_CODE` | No | unset; sent as `test_event_code` only when set |
+| `META_CAPI_TEST_EVENT_CODE` | No | unset; sent as `test_event_code` only when set. When set, the GoHighLevel grade webhook is also skipped |
+| `GHL_GRADE_WEBHOOK_URL` | No | unset; the grade webhook is skipped. Never commit a real URL |
 | `DATA_DIR` | No | a directory under the system temp dir |
 | `SESSION_TYPE` | No | `cachelib` (files on disk; `filesystem` is an alias) |
 | `SESSION_FILE_DIR` | No | `$DATA_DIR/sessions` |
@@ -74,7 +75,21 @@ The audit CTA still links to `https://audit.theviralmarketingcompany.com/?utm_so
 
 The Conversions API call uses `META_CAPI_ACCESS_TOKEN`. If that variable is missing or blank, the call is skipped. `META_CAPI_TEST_EVENT_CODE`, when set, is sent as `test_event_code`. The request is sent in the background so the report page does not wait on Meta. A non-2xx response is a failure; the log is only the status code and `fbtrace_id`. Match fields, when present, are client IP (`CF-Connecting-IP` first, otherwise the first `X-Forwarded-For` hop), user agent, `_fbp`, `_fbc` (or an `fbc` built from the stored `fbclid`), and `https://<host><path>`. An email is sent only when the session has one, as a SHA-256 hash, and `jordan+test` addresses are left out. The ad account id is not included. The audit CTA is pixel-only.
 
-Only the browser session that created the report fires the grade view, and only once per account. Opening a shared `/report/<id>` link does not fire the pixel event, the Google Ads conversion, or the Conversions API call. Server-side session files expire after about two hours.
+Only the browser session that created the report fires the grade view, and only once per account. Opening a shared `/report/<id>` link does not fire the pixel event, the Google Ads conversion, or the Conversions API call. That same first creator view is the only time the app notifies GoHighLevel. Server-side session files expire after about two hours.
+
+## GoHighLevel grade sync
+
+When a grade finishes, the app POSTs JSON to `GHL_GRADE_WEBHOOK_URL`:
+
+```json
+{"email": "lead@example.com", "score": 82, "top_issue": "Budget Capacity & Structure", "tags": ["grader completed"]}
+```
+
+`email` is the address captured by `/start`. `score` is the overall grade score. `top_issue` is the name of the lowest-scoring category under 60, other than Overall System Alignment. When every check is 60 or above, `top_issue` is an empty string. The report URL and report id are not included. The call runs in the background with a 5 second timeout. A failure is logged as an exception type or an HTTP status code and does not affect the report.
+
+The webhook is skipped, with one info line and no URL, when `GHL_GRADE_WEBHOOK_URL` is unset. It is also skipped for a test grade: no email was captured, the address contains `jordan+test`, or `META_CAPI_TEST_EVENT_CODE` is set. A grade with no campaign rows is skipped as no data. The first view is claimed in SQLite, so only one gunicorn worker sends the webhook and the Conversions API event.
+
+In GoHighLevel, create a workflow with an Inbound Webhook trigger. Copy that trigger's URL into the Render env var `GHL_GRADE_WEBHOOK_URL` (do not put it in the repo). On the webhook body, find or create the contact by `email`, add the tag `grader completed`, and save `score` and `top_issue` onto the contact's custom fields.
 
 `GET /start` accepts `email`, `utm_*`, and `fbclid` from the GHL form. A valid address is stored lowercased in the server-side session and later hashed as `em` on `GraderGradeView`. The response is an empty 302 to `https://theviralmarketingcompany.com/meta-ads-grader-thanks` with only `utm_*` and `fbclid`. The email is not in that URL, the body, or the logs. The session cookie is host-only and `SameSite=Lax`, so the thanks page's Connect link must return to the same grader host (`/connect` on that host) for the address to survive Meta OAuth.
 

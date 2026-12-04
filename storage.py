@@ -41,15 +41,32 @@ def _scrub(value):
 
 
 class ReportStore:
+    """Base store. claim_first_view is atomic in-process for memory-backed stores."""
+
+    def __init__(self):
+        self._claim_lock = threading.Lock()
+        self._claims = set()
+
     def save(self, report):
         raise NotImplementedError
 
     def get(self, report_id):
         raise NotImplementedError
 
+    def claim_first_view(self, report_id):
+        """Return True only for the first claim of this id. Invalid ids are False."""
+        if not isinstance(report_id, str) or not _ID_RE.fullmatch(report_id):
+            return False
+        with self._claim_lock:
+            if report_id in self._claims:
+                return False
+            self._claims.add(report_id)
+            return True
+
 
 class SqliteReportStore(ReportStore):
     def __init__(self, path):
+        super().__init__()
         self.path = path
         parent = os.path.dirname(path)
         if parent:
@@ -63,6 +80,14 @@ class SqliteReportStore(ReportStore):
                     id TEXT PRIMARY KEY,
                     payload TEXT NOT NULL,
                     created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS report_claims (
+                    report_id TEXT PRIMARY KEY,
+                    claimed_at INTEGER NOT NULL
                 )
                 """
             )
@@ -117,6 +142,21 @@ class SqliteReportStore(ReportStore):
         if row is None:
             return None
         return json.loads(row["payload"])
+
+    def claim_first_view(self, report_id):
+        """True only for the first successful insert. Safe across processes."""
+        if not isinstance(report_id, str) or not _ID_RE.fullmatch(report_id):
+            return False
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO report_claims VALUES (?, ?)",
+                (report_id, int(time.time())),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
 
 
 def open_report_store():
