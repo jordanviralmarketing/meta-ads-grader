@@ -112,9 +112,11 @@ class GradeWebhookTests(unittest.TestCase):
         def explode(url, json=None, timeout=None):
             raise ghl.requests.Timeout("timed out " + WEBHOOK + " " + EMAIL)
 
-        with mock.patch.object(ghl.requests, "post", side_effect=explode):
+        with mock.patch.object(ghl.time, "sleep") as sleep, \
+                mock.patch.object(ghl.requests, "post", side_effect=explode):
             with self.assertLogs("ghl", level="WARNING") as logs:
                 ghl._post(WEBHOOK, ghl.grade_payload(EMAIL, 70, "Creative Volume & Variety"))
+        sleep.assert_called_once_with(2)
         text = "\n".join(logs.output)
         self.assertIn("error=Timeout", text)
         self.assertNotIn(EMAIL, text)
@@ -122,7 +124,8 @@ class GradeWebhookTests(unittest.TestCase):
         self.assertNotIn("hooks.example", text)
 
         failed = _json({"error": EMAIL, "url": WEBHOOK}, status_code=502)
-        with mock.patch.object(ghl.requests, "post", return_value=failed):
+        with mock.patch.object(ghl.time, "sleep"), \
+                mock.patch.object(ghl.requests, "post", return_value=failed):
             with self.assertLogs("ghl", level="WARNING") as logs:
                 ghl._post(WEBHOOK, ghl.grade_payload(EMAIL, 70, "Creative Volume & Variety"))
         text = "\n".join(logs.output)
@@ -198,6 +201,95 @@ class GradeWebhookTests(unittest.TestCase):
             os.environ.pop("GHL_GRADE_WEBHOOK_URL", None)
         self.assertEqual(viewed.status_code, 200)
         self.assertIn("Your Meta Ads Grade", viewed.get_data(as_text=True))
+
+    def test_retries_5xx_once_then_succeeds(self):
+        responses = [
+            _json({"error": EMAIL}, status_code=503),
+            _json({"ok": True}, status_code=200),
+        ]
+        with mock.patch.object(ghl.time, "sleep") as sleep, \
+                mock.patch.object(ghl.requests, "post", side_effect=responses) as post:
+            with self.assertLogs("ghl", level="WARNING") as logs:
+                ghl._post(WEBHOOK, ghl.grade_payload(EMAIL, 70, "Signal Quality"))
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(2)
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("status=503"), 1)
+        self.assertNotIn(EMAIL, text)
+        self.assertNotIn(WEBHOOK, text)
+
+    def test_retries_timeout_once_then_succeeds(self):
+        responses = [
+            ghl.requests.Timeout("timed out " + WEBHOOK + " " + EMAIL),
+            _json({"ok": True}, status_code=200),
+        ]
+        with mock.patch.object(ghl.time, "sleep") as sleep, \
+                mock.patch.object(ghl.requests, "post", side_effect=responses) as post:
+            with self.assertLogs("ghl", level="WARNING") as logs:
+                ghl._post(WEBHOOK, ghl.grade_payload(EMAIL, 70, "Signal Quality"))
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(2)
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("error=Timeout"), 1)
+        self.assertNotIn(EMAIL, text)
+        self.assertNotIn(WEBHOOK, text)
+
+    def test_4xx_is_not_retried(self):
+        failed = _json({"error": EMAIL}, status_code=422)
+        with mock.patch.object(ghl.time, "sleep") as sleep, \
+                mock.patch.object(ghl.requests, "post", return_value=failed) as post:
+            with self.assertLogs("ghl", level="WARNING") as logs:
+                ghl._post(WEBHOOK, ghl.grade_payload(EMAIL, 70, "Signal Quality"))
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
+        text = "\n".join(logs.output)
+        self.assertIn("status=422", text)
+        self.assertNotIn(EMAIL, text)
+        self.assertNotIn(WEBHOOK, text)
+        self.assertNotIn("response-body-do-not-log", text)
+
+    def test_two_failures_do_not_break_the_report(self):
+        os.environ["GHL_GRADE_WEBHOOK_URL"] = WEBHOOK
+        report_id = self._finish_grade(EMAIL)
+        calls = []
+        sleeps = []
+        entered_sleep = threading.Event()
+        release = threading.Event()
+
+        def fail(url, json=None, timeout=None):
+            calls.append(url)
+            raise ghl.requests.ConnectionError("refused " + WEBHOOK + " " + EMAIL)
+
+        def hold_sleep(seconds):
+            sleeps.append(seconds)
+            entered_sleep.set()
+            release.wait(2)
+
+        try:
+            with mock.patch.object(ghl.time, "sleep", hold_sleep), \
+                    mock.patch.object(ghl.requests, "post", side_effect=fail):
+                with self.assertLogs("ghl", level="WARNING") as logs:
+                    viewed = self.client.get("/report/" + report_id)
+                    self.assertEqual(viewed.status_code, 200)
+                    self.assertIn("Your Meta Ads Grade", viewed.get_data(as_text=True))
+                    self.assertTrue(entered_sleep.wait(2))
+                    self.assertEqual(len(calls), 1)
+                    release.set()
+                    deadline = time.time() + 2
+                    while time.time() < deadline and sum(
+                        "error=ConnectionError" in line for line in logs.output
+                    ) < 2:
+                        threading.Event().wait(0.01)
+        finally:
+            release.set()
+            os.environ.pop("GHL_GRADE_WEBHOOK_URL", None)
+
+        self.assertEqual(sleeps, [2])
+        self.assertEqual(calls, [WEBHOOK, WEBHOOK])
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("error=ConnectionError"), 2)
+        self.assertNotIn(EMAIL, text)
+        self.assertNotIn(WEBHOOK, text)
 
     def test_claim_first_view_is_once_and_rejects_bad_ids(self):
         path = os.path.join(tempfile.mkdtemp(), "reports.sqlite")

@@ -8,10 +8,12 @@ contact, and it is never written to a log line.
 import logging
 import os
 import threading
+import time
 
 import requests
 
 _log = logging.getLogger(__name__)
+_RETRY_DELAY_SECONDS = 2
 
 
 def webhook_url():
@@ -67,15 +69,26 @@ def grade_payload(email, score, issue):
     }
 
 
-def _post(url, payload):
+def _attempt(url, payload):
+    """One POST. Returns (succeeded, retry). Retry is for timeout, connection error, or 5xx."""
     try:
         response = requests.post(url, json=payload, timeout=5)
     except Exception as exc:
         _log.warning("GHL grade webhook failed error=%s", type(exc).__name__)
-        return
+        return False, isinstance(exc, (requests.Timeout, requests.ConnectionError))
     if 200 <= response.status_code < 300:
-        return
+        return True, False
     _log.warning("GHL grade webhook failed status=%s", response.status_code)
+    return False, 500 <= response.status_code < 600
+
+
+def _post(url, payload):
+    """POST on the background thread. One retry after 2 seconds. A 4xx is final."""
+    succeeded, retry = _attempt(url, payload)
+    if succeeded or not retry:
+        return
+    time.sleep(_RETRY_DELAY_SECONDS)
+    _attempt(url, payload)
 
 
 def schedule_grade(email, score, issue, has_data=True):
